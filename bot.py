@@ -21,6 +21,7 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 XAI_API_KEY = os.environ.get("XAI_API_KEY", "")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 # ── LOGGING ───────────────────────────────────────────────
 logging.basicConfig(
@@ -194,23 +195,48 @@ _raid_mode_active = defaultdict(bool)       # guild_id -> bool
 _known_webhooks = defaultdict(set)          # guild_id -> set[webhook_id]
 
 
-# ── AI CHAT (Groq / xAI Grok) ─────────────────────────────────
+# ── AI CHAT (Groq / xAI Grok / OpenAI) ────────────────────────
 AI_CHAT_CHANNEL_NAME = "ai-chat"
 GROQ_MODEL = "openai/gpt-oss-20b"  # Llama models were retired from Groq in June 2026; this is Groq's recommended open-weight replacement
 XAI_MODEL = "grok-4.6"  # paid API — usage on this model incurs real cost on the xAI account
-AI_SYSTEM_PROMPT = (
+OPENAI_MODEL = "gpt-5.6-luna"  # paid API — Luna is OpenAI's cheapest current-gen tier, picked for high-volume chat use; Sol/Terra are pricier alternatives
+
+AI_BASE_SYSTEM_PROMPT = (
     "You are a friendly, helpful assistant chatting in a Discord server. "
     "Keep replies warm, clear, and reasonably concise (a few sentences unless more detail is truly needed). "
     "Avoid Discord markdown headers; plain conversational text is fine. "
     "Never write @everyone, @here, or any user/role mention in your replies, even if asked to — "
     "if someone asks you to ping everyone or a role, politely decline and explain you can't do that."
 )
+
+# Identity line per provider — models (especially open-weight ones) can otherwise default
+# to claiming they're "GPT-4" or "ChatGPT" from training-data habit, even when they're not.
+# This makes sure the bot tells the truth about what it's actually running on.
+AI_IDENTITY_PROMPT = {
+    "groq": (
+        f"If asked what model or AI you are, say honestly that you're running on the "
+        f"open-weight model {GROQ_MODEL}, served via Groq. You are NOT GPT-4, GPT-5, ChatGPT, or Claude."
+    ),
+    "grok": (
+        f"If asked what model or AI you are, say honestly that you're running on xAI's {XAI_MODEL} (Grok), "
+        f"served via the xAI API. You are NOT GPT-4, GPT-5, ChatGPT, or Claude."
+    ),
+    "openai": (
+        f"If asked what model or AI you are, say honestly that you're running on OpenAI's {OPENAI_MODEL}, "
+        f"served via the OpenAI API."
+    ),
+}
+
 AI_MAX_HISTORY_CHARS = 800  # trims the user's message if it's excessively long
 
-_ai_chat_enabled = defaultdict(lambda: True)     # guild_id -> bool, default ON
-_ai_provider = defaultdict(lambda: "groq")        # guild_id -> "groq" or "grok"
+_ai_chat_enabled = defaultdict(lambda: True)      # guild_id -> bool, default ON
+_ai_provider = defaultdict(lambda: "groq")         # guild_id -> "groq", "grok", or "openai"
 
 _groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+
+
+def _system_prompt_for(provider: str) -> str:
+    return f"{AI_BASE_SYSTEM_PROMPT} {AI_IDENTITY_PROMPT.get(provider, '')}"
 
 
 def _groq_chat_sync(user_message: str) -> str:
@@ -218,7 +244,7 @@ def _groq_chat_sync(user_message: str) -> str:
     completion = _groq_client.chat.completions.create(
         model=GROQ_MODEL,
         messages=[
-            {"role": "system", "content": AI_SYSTEM_PROMPT},
+            {"role": "system", "content": _system_prompt_for("groq")},
             {"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]}
         ],
         max_tokens=1500,
@@ -238,7 +264,30 @@ def _xai_chat_sync(user_message: str) -> str:
         json={
             "model": XAI_MODEL,
             "messages": [
-                {"role": "system", "content": AI_SYSTEM_PROMPT},
+                {"role": "system", "content": _system_prompt_for("grok")},
+                {"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]}
+            ],
+            "max_tokens": 1500,
+            "temperature": 0.7
+        },
+        timeout=30
+    )
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
+
+
+def _openai_chat_sync(user_message: str) -> str:
+    """Blocking call to OpenAI's real API — run off the event loop."""
+    r = requests.post(
+        "https://api.openai.com/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {OPENAI_API_KEY}",
+            "Content-Type": "application/json"
+        },
+        json={
+            "model": OPENAI_MODEL,
+            "messages": [
+                {"role": "system", "content": _system_prompt_for("openai")},
                 {"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]}
             ],
             "max_tokens": 1500,
@@ -260,6 +309,15 @@ async def generate_ai_reply(user_message: str, guild_id: int) -> str:
             return await asyncio.to_thread(_xai_chat_sync, user_message)
         except Exception as e:
             logger.error(f"xAI Grok chat error: {e}")
+            return "⚠ Sorry, I couldn't get a response right now — try again in a moment."
+
+    if provider == "openai":
+        if not OPENAI_API_KEY:
+            return "⚠ OpenAI isn't configured yet — an `OPENAI_API_KEY` needs to be set."
+        try:
+            return await asyncio.to_thread(_openai_chat_sync, user_message)
+        except Exception as e:
+            logger.error(f"OpenAI chat error: {e}")
             return "⚠ Sorry, I couldn't get a response right now — try again in a moment."
 
     if _groq_client is None:
@@ -2152,11 +2210,12 @@ async def disable_ai_chat(interaction: discord.Interaction):
     await interaction.response.send_message("🔇 AI chat is now **disabled**.")
 
 
-@bot.tree.command(name="changeaimodel", description="Switch the AI chat provider between Groq and Grok (Dev only)")
+@bot.tree.command(name="changeaimodel", description="Switch the AI chat provider between Groq, Grok, and OpenAI (Dev only)")
 @app_commands.describe(provider="Which AI provider to use")
 @app_commands.choices(provider=[
     app_commands.Choice(name="Groq (free)", value="groq"),
     app_commands.Choice(name="Grok / xAI (paid)", value="grok"),
+    app_commands.Choice(name="OpenAI GPT-5.6 (paid)", value="openai"),
 ])
 async def changeaimodel(interaction: discord.Interaction, provider: app_commands.Choice[str]):
     if not is_dev_or_dev_role(interaction):
@@ -2170,8 +2229,17 @@ async def changeaimodel(interaction: discord.Interaction, provider: app_commands
         )
         return
 
+    if provider.value == "openai" and not OPENAI_API_KEY:
+        await interaction.response.send_message(
+            "⚠ Can't switch to OpenAI — no `OPENAI_API_KEY` is set in the environment yet.",
+            ephemeral=True
+        )
+        return
+
     _ai_provider[interaction.guild.id] = provider.value
-    warning = "\n💰 Heads up: Grok's API is **paid**, usage will incur real cost." if provider.value == "grok" else ""
+    warning = ""
+    if provider.value in ("grok", "openai"):
+        warning = f"\n💰 Heads up: {provider.name} is **paid**, usage will incur real cost."
     await interaction.response.send_message(f"🔀 AI chat provider switched to **{provider.name}**.{warning}")
 
 
