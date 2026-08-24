@@ -272,6 +272,8 @@ def _xai_chat_sync(user_message: str) -> str:
         },
         timeout=30
     )
+    if not r.ok:
+        logger.error(f"xAI API {r.status_code} response body: {r.text}")
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"]
 
@@ -295,6 +297,8 @@ def _openai_chat_sync(user_message: str) -> str:
         },
         timeout=30
     )
+    if not r.ok:
+        logger.error(f"OpenAI API {r.status_code} response body: {r.text}")
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"]
 
