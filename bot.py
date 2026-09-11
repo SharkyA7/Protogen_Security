@@ -21,6 +21,9 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 XAI_API_KEY = os.environ.get("XAI_API_KEY", "")
+VERCEL_API_TOKEN = os.environ.get("VERCEL_API_TOKEN", "")
+VERCEL_PROJECT_ID = os.environ.get("VERCEL_PROJECT_ID", "")
+VERCEL_TEAM_ID = os.environ.get("VERCEL_TEAM_ID", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 # ── LOGGING ───────────────────────────────────────────────
@@ -1830,6 +1833,77 @@ async def devinfo(interaction: discord.Interaction, member: discord.Member = Non
     await interaction.response.send_message(embed=embed)
 
 
+# ── BACKEND STATUS (Vercel) ───────────────────────────────
+STATE_EMOJI = {
+    "READY": "🟢",
+    "ERROR": "🔴",
+    "BUILDING": "🟡",
+    "QUEUED": "🟡",
+    "CANCELED": "⚪",
+    "INITIALIZING": "🟡"
+}
+
+
+@bot.tree.command(name="backendstatus", description="Show live backend/website deployment status")
+async def backendstatus(interaction: discord.Interaction):
+    if not VERCEL_API_TOKEN or not VERCEL_PROJECT_ID:
+        await interaction.response.send_message(
+            "⚠ Backend status isn't configured yet — `VERCEL_API_TOKEN` and `VERCEL_PROJECT_ID` need to be set.",
+            ephemeral=True
+        )
+        return
+
+    await interaction.response.defer()
+    headers = {"Authorization": f"Bearer {VERCEL_API_TOKEN}"}
+    params = {"teamId": VERCEL_TEAM_ID} if VERCEL_TEAM_ID else {}
+
+    try:
+        project_resp = await asyncio.to_thread(
+            requests.get,
+            f"https://api.vercel.com/v9/projects/{VERCEL_PROJECT_ID}",
+            headers=headers, params=params, timeout=15
+        )
+        project_resp.raise_for_status()
+        project = project_resp.json()
+
+        deploy_resp = await asyncio.to_thread(
+            requests.get,
+            "https://api.vercel.com/v6/deployments",
+            headers=headers,
+            params={**params, "projectId": VERCEL_PROJECT_ID, "limit": 1},
+            timeout=15
+        )
+        deploy_resp.raise_for_status()
+        deployments = deploy_resp.json().get("deployments", [])
+    except requests.exceptions.HTTPError as e:
+        logger.error(f"Vercel API error: {e.response.status_code} {e.response.text}")
+        await interaction.followup.send("⚠ Couldn't reach Vercel's API — check the token/project ID.")
+        return
+    except Exception as e:
+        logger.error(f"Vercel API error: {e}")
+        await interaction.followup.send("⚠ Something went wrong fetching backend status.")
+        return
+
+    embed = discord.Embed(title="🌐 Backend Status", color=0x0070F3, timestamp=discord.utils.utcnow())
+    embed.add_field(name="Project", value=project.get("name", "Unknown"), inline=True)
+    embed.add_field(name="Framework", value=project.get("framework") or "—", inline=True)
+
+    if deployments:
+        latest = deployments[0]
+        state = latest.get("state", "UNKNOWN")
+        emoji = STATE_EMOJI.get(state, "⚪")
+        created_ms = latest.get("created")
+        deployed_str = f"<t:{created_ms // 1000}:R>" if created_ms else "Unknown"
+        embed.add_field(name="Latest Deployment", value=f"{emoji} {state}", inline=True)
+        embed.add_field(name="Deployed", value=deployed_str, inline=True)
+        if latest.get("url"):
+            embed.add_field(name="URL", value=f"https://{latest['url']}", inline=False)
+    else:
+        embed.add_field(name="Latest Deployment", value="No deployments found", inline=False)
+
+    await interaction.followup.send(embed=embed)
+
+
 # ── SERVER STATS & BOT INFO ────────────────────────────────
 
 @bot.tree.command(name="serverstats", description="Show server statistics")
@@ -2011,6 +2085,7 @@ async def help_command(interaction: discord.Interaction):
             "`/devinfo [member]` — View your or another member's dev info\n"
             "`/reportuser` — Privately report a member to the mod/dev team\n"
             "`/serverstats` — View server statistics\n"
+            "`/backendstatus` — View live website/backend deployment status\n"
             "`/botinfo` — View bot info (ping, uptime)\n"
             "`/help` — Show this command list\n"
             "💬 **Mention the bot in #ai-chat** — Chat with the AI assistant (if enabled)\n"
