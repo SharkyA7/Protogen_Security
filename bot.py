@@ -2564,40 +2564,48 @@ async def deletedpythonfileproto_error(interaction: discord.Interaction, error):
 
 def run_bot_forever():
     """
-    Runs the bot with crash handling + exponential backoff.
-    This keeps ONE process alive across transient errors instead of relying
-    on the host to restart the whole process (which triggers a fresh
-    IDENTIFY to Discord's gateway and can contribute to rate limiting).
+    Runs the bot. discord.Client.run() can only be called once per client:
+    it closes the aiohttp session on exit, and the global `bot` (with all its
+    registered commands/events) can't be reused. So on any failure we wait,
+    then re-exec the whole Python process to get a fresh client and session.
+    The backoff is carried across restarts through an env var.
     """
-    backoff = 5  # seconds
-    max_backoff = 300  # 5 minutes
+    import sys
 
-    while True:
-        try:
-            if not TOKEN:
-                logger.critical("DISCORD_BOT_TOKEN is not set. Exiting.")
-                return
-            bot_status["ready"] = False
-            bot.run(TOKEN, log_handler=None)
-            # bot.run() only returns after a clean shutdown (e.g. /shutdown command)
-            logger.info("Bot shut down cleanly. Not restarting.")
-            return
-        except discord.LoginFailure:
-            logger.critical("Invalid Discord token. Check DISCORD_BOT_TOKEN. Exiting.")
-            return
-        except discord.HTTPException as e:
-            if e.status == 429:
-                logger.error(f"Rate limited by Discord (429). Backing off for {backoff}s.")
-            else:
-                logger.error(f"Discord HTTP error: {e}. Retrying in {backoff}s.")
-        except Exception as e:
-            logger.error(f"Unhandled exception in bot.run(): {e}", exc_info=True)
+    backoff = int(os.environ.get("BOT_RESTART_BACKOFF", "5"))
+    max_backoff = 600  # 10 minutes
 
+    if not TOKEN:
+        logger.critical("DISCORD_BOT_TOKEN is not set. Exiting.")
+        return
+
+    try:
         bot_status["ready"] = False
-        bot_status["last_disconnect_at"] = time.time()
-        logger.info(f"Reconnecting in {backoff}s...")
-        time.sleep(backoff)
-        backoff = min(backoff * 2, max_backoff)  # exponential backoff, capped at 5 min
+        bot.run(TOKEN, log_handler=None)
+        # bot.run() only returns after a clean shutdown (e.g. /shutdown command)
+        logger.info("Bot shut down cleanly. Not restarting.")
+        return
+    except discord.LoginFailure:
+        logger.critical("Invalid Discord token. Check DISCORD_BOT_TOKEN. Exiting.")
+        return
+    except discord.HTTPException as e:
+        if e.status == 429:
+            # Shared-host IPs often get throttled/banned at login; retrying fast
+            # makes it last longer, so wait at least 2 minutes.
+            backoff = max(backoff, 120)
+            logger.error(f"Rate limited by Discord (429). Backing off for {backoff}s.")
+        else:
+            logger.error(f"Discord HTTP error: {e}. Retrying in {backoff}s.")
+    except Exception as e:
+        logger.error(f"Unhandled exception in bot.run(): {e}", exc_info=True)
+
+    bot_status["ready"] = False
+    bot_status["last_disconnect_at"] = time.time()
+    logger.info(f"Restarting process in {backoff}s...")
+    time.sleep(backoff)
+
+    os.environ["BOT_RESTART_BACKOFF"] = str(min(backoff * 2, max_backoff))
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 if __name__ == "__main__":
