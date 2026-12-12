@@ -204,7 +204,7 @@ AI_CHAT_CHANNEL_NAME = "ai-chat"
 GROQ_MODEL = "openai/gpt-oss-20b"  # Llama models were retired from Groq in June 2026; this is Groq's recommended open-weight replacement
 XAI_MODEL = "grok-4.6"  # paid API — usage on this model incurs real cost on the xAI account
 OPENAI_MODEL = "gpt-5.6-luna"  # paid API — Luna is OpenAI's cheapest current-gen tier, picked for high-volume chat use; Sol/Terra are pricier alternatives
-NVIDIA_NIM_MODEL = "meta/llama-3.3-70b-instruct"  # NVIDIA NIM — free tier available, paid for higher throughput; OpenAI-compatible endpoint
+NVIDIA_NIM_MODEL = "meta/llama-3.1-70b-instruct"  # NVIDIA NIM — free tier available, paid for higher throughput; OpenAI-compatible endpoint (Llama 3.3 EOL'd Aug 2026)
 
 AI_BASE_SYSTEM_PROMPT = (
     "You are a friendly, helpful assistant chatting in a Discord server. "
