@@ -25,6 +25,7 @@ VERCEL_API_TOKEN = os.environ.get("VERCEL_API_TOKEN", "")
 VERCEL_PROJECT_ID = os.environ.get("VERCEL_PROJECT_ID", "")
 VERCEL_TEAM_ID = os.environ.get("VERCEL_TEAM_ID", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "")
 
 # ── LOGGING ───────────────────────────────────────────────
 logging.basicConfig(
@@ -203,6 +204,7 @@ AI_CHAT_CHANNEL_NAME = "ai-chat"
 GROQ_MODEL = "openai/gpt-oss-20b"  # Llama models were retired from Groq in June 2026; this is Groq's recommended open-weight replacement
 XAI_MODEL = "grok-4.6"  # paid API — usage on this model incurs real cost on the xAI account
 OPENAI_MODEL = "gpt-5.6-luna"  # paid API — Luna is OpenAI's cheapest current-gen tier, picked for high-volume chat use; Sol/Terra are pricier alternatives
+NVIDIA_NIM_MODEL = "meta/llama-3.3-70b-instruct"  # NVIDIA NIM — free tier available, paid for higher throughput; OpenAI-compatible endpoint
 
 AI_BASE_SYSTEM_PROMPT = (
     "You are a friendly, helpful assistant chatting in a Discord server. "
@@ -228,12 +230,16 @@ AI_IDENTITY_PROMPT = {
         f"If asked what model or AI you are, say honestly that you're running on OpenAI's {OPENAI_MODEL}, "
         f"served via the OpenAI API."
     ),
+    "nvidia": (
+        f"If asked what model or AI you are, say honestly that you're running on NVIDIA's {NVIDIA_NIM_MODEL}, "
+        f"served via NVIDIA NIM (NVIDIA Inference Microservices). You are NOT GPT-4, GPT-5, ChatGPT, or Claude."
+    ),
 }
 
 AI_MAX_HISTORY_CHARS = 800  # trims the user's message if it's excessively long
 
 _ai_chat_enabled = defaultdict(lambda: True)      # guild_id -> bool, default ON
-_ai_provider = defaultdict(lambda: "groq")         # guild_id -> "groq", "grok", or "openai"
+_ai_provider = defaultdict(lambda: "groq")         # guild_id -> "groq", "grok", "openai", or "nvidia"
 
 _groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
@@ -306,6 +312,31 @@ def _openai_chat_sync(user_message: str) -> str:
     return r.json()["choices"][0]["message"]["content"]
 
 
+def _nvidia_chat_sync(user_message: str) -> str:
+    """Blocking call to NVIDIA NIM API (OpenAI-compatible REST endpoint) — run off the event loop."""
+    r = requests.post(
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {NVIDIA_API_KEY}",
+            "Content-Type": "application/json"
+        },
+        json={
+            "model": NVIDIA_NIM_MODEL,
+            "messages": [
+                {"role": "system", "content": _system_prompt_for("nvidia")},
+                {"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]}
+            ],
+            "max_tokens": 1500,
+            "temperature": 0.7
+        },
+        timeout=30
+    )
+    if not r.ok:
+        logger.error(f"NVIDIA NIM API {r.status_code} response body: {r.text}")
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
+
+
 async def generate_ai_reply(user_message: str, guild_id: int) -> str:
     provider = _ai_provider[guild_id]
 
@@ -325,6 +356,15 @@ async def generate_ai_reply(user_message: str, guild_id: int) -> str:
             return await asyncio.to_thread(_openai_chat_sync, user_message)
         except Exception as e:
             logger.error(f"OpenAI chat error: {e}")
+            return "⚠ Sorry, I couldn't get a response right now — try again in a moment."
+
+    if provider == "nvidia":
+        if not NVIDIA_API_KEY:
+            return "⚠ NVIDIA NIM isn't configured yet — a `NVIDIA_API_KEY` needs to be set."
+        try:
+            return await asyncio.to_thread(_nvidia_chat_sync, user_message)
+        except Exception as e:
+            logger.error(f"NVIDIA NIM chat error: {e}")
             return "⚠ Sorry, I couldn't get a response right now — try again in a moment."
 
     if _groq_client is None:
@@ -1553,6 +1593,12 @@ async def kick(interaction: discord.Interaction, member: discord.Member, reason:
     if member.id == DEV_USER_ID or any(r.name in PROTECTED_ROLES for r in member.roles):
         await interaction.response.send_message("⛔ This member is protected and cannot be kicked.", ephemeral=True)
         return
+    if member.top_role >= interaction.user.top_role and interaction.user.id != DEV_USER_ID and interaction.user.id != interaction.guild.owner_id:
+        await interaction.response.send_message("⛔ You cannot kick this member — their highest role is higher than or equal to yours.", ephemeral=True)
+        return
+    if member.top_role >= interaction.guild.me.top_role:
+        await interaction.response.send_message("⛔ I cannot kick this member — their highest role is higher than or equal to mine.", ephemeral=True)
+        return
     try:
         await member.kick(reason=reason)
         await interaction.response.send_message(f"👢 {member.mention} has been kicked. Reason: {reason}")
@@ -1572,6 +1618,12 @@ async def kick_error(interaction: discord.Interaction, error):
 async def ban(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
     if member.id == DEV_USER_ID or any(r.name in PROTECTED_ROLES for r in member.roles):
         await interaction.response.send_message("⛔ This member is protected and cannot be banned.", ephemeral=True)
+        return
+    if member.top_role >= interaction.user.top_role and interaction.user.id != DEV_USER_ID and interaction.user.id != interaction.guild.owner_id:
+        await interaction.response.send_message("⛔ You cannot ban this member — their highest role is higher than or equal to yours.", ephemeral=True)
+        return
+    if member.top_role >= interaction.guild.me.top_role:
+        await interaction.response.send_message("⛔ I cannot ban this member — their highest role is higher than or equal to mine.", ephemeral=True)
         return
     try:
         await member.ban(reason=reason)
@@ -1593,6 +1645,15 @@ async def timeout(interaction: discord.Interaction, member: discord.Member, minu
     if member.id == DEV_USER_ID or any(r.name in PROTECTED_ROLES for r in member.roles):
         await interaction.response.send_message("⛔ This member is protected and cannot be timed out.", ephemeral=True)
         return
+    if member.top_role >= interaction.user.top_role and interaction.user.id != DEV_USER_ID and interaction.user.id != interaction.guild.owner_id:
+        await interaction.response.send_message("⛔ You cannot timeout this member — their highest role is higher than or equal to yours.", ephemeral=True)
+        return
+    if member.top_role >= interaction.guild.me.top_role:
+        await interaction.response.send_message("⛔ I cannot timeout this member — their highest role is higher than or equal to mine.", ephemeral=True)
+        return
+    if minutes < 1 or minutes > 40320:
+        await interaction.response.send_message("⚠ Minutes must be between 1 and 40320 (Discord max).", ephemeral=True)
+        return
     import datetime
     try:
         duration = datetime.timedelta(minutes=minutes)
@@ -1600,6 +1661,8 @@ async def timeout(interaction: discord.Interaction, member: discord.Member, minu
         await interaction.response.send_message(f"🔇 {member.mention} has been timed out for {minutes} minute(s). Reason: {reason}")
     except discord.Forbidden:
         await interaction.response.send_message("⚠ I don't have permission to timeout this member.", ephemeral=True)
+    except discord.HTTPException as e:
+        await interaction.response.send_message(f"⚠ Failed to timeout member: {e}", ephemeral=True)
 
 
 @timeout.error
@@ -1958,6 +2021,19 @@ async def revokerole(interaction: discord.Interaction, member: discord.Member, r
         )
         return
 
+    if member.top_role >= interaction.user.top_role and interaction.user.id != DEV_USER_ID and interaction.user.id != interaction.guild.owner_id:
+        await interaction.response.send_message(
+            "⛔ You cannot revoke roles from this member — their highest role is higher than or equal to yours.",
+            ephemeral=True
+        )
+        return
+    if member.top_role >= interaction.guild.me.top_role:
+        await interaction.response.send_message(
+            "⛔ I cannot revoke roles from this member — their highest role is higher than or equal to mine.",
+            ephemeral=True
+        )
+        return
+
     try:
         await member.remove_roles(role, reason=reason)
         await interaction.response.send_message(
@@ -2289,12 +2365,13 @@ async def disable_ai_chat(interaction: discord.Interaction):
     await interaction.response.send_message("🔇 AI chat is now **disabled**.")
 
 
-@bot.tree.command(name="changeaimodel", description="Switch the AI chat provider between Groq, Grok, and OpenAI (Dev only)")
+@bot.tree.command(name="changeaimodel", description="Switch the AI chat provider between Groq, Grok, OpenAI, and NVIDIA NIM (Dev only)")
 @app_commands.describe(provider="Which AI provider to use")
 @app_commands.choices(provider=[
     app_commands.Choice(name="Groq (free)", value="groq"),
     app_commands.Choice(name="Grok / xAI (paid)", value="grok"),
     app_commands.Choice(name="OpenAI GPT-5.6 (paid)", value="openai"),
+    app_commands.Choice(name="NVIDIA NIM (free tier)", value="nvidia"),
 ])
 async def changeaimodel(interaction: discord.Interaction, provider: app_commands.Choice[str]):
     if not is_dev_or_dev_role(interaction):
@@ -2311,6 +2388,13 @@ async def changeaimodel(interaction: discord.Interaction, provider: app_commands
     if provider.value == "openai" and not OPENAI_API_KEY:
         await interaction.response.send_message(
             "⚠ Can't switch to OpenAI — no `OPENAI_API_KEY` is set in the environment yet.",
+            ephemeral=True
+        )
+        return
+
+    if provider.value == "nvidia" and not NVIDIA_API_KEY:
+        await interaction.response.send_message(
+            "⚠ Can't switch to NVIDIA NIM — no `NVIDIA_API_KEY` is set in the environment yet.",
             ephemeral=True
         )
         return
@@ -2380,6 +2464,12 @@ async def nickname(interaction: discord.Interaction, member: discord.Member, new
     if member.id == DEV_USER_ID or any(r.name in PROTECTED_ROLES for r in member.roles):
         await interaction.response.send_message("⛔ This member is protected and cannot be renamed.", ephemeral=True)
         return
+    if member.top_role >= interaction.user.top_role and interaction.user.id != DEV_USER_ID and interaction.user.id != interaction.guild.owner_id:
+        await interaction.response.send_message("⛔ You cannot rename this member — their highest role is higher than or equal to yours.", ephemeral=True)
+        return
+    if member.top_role >= interaction.guild.me.top_role:
+        await interaction.response.send_message("⛔ I cannot rename this member — their highest role is higher than or equal to mine.", ephemeral=True)
+        return
     try:
         await member.edit(nick=new_nickname)
         if new_nickname:
@@ -2448,7 +2538,7 @@ async def broadcast(interaction: discord.Interaction, message: str, target: disc
 
     for channel in channels:
         try:
-            sent_msg = await channel.send(message)
+            sent_msg = await channel.send(message, allowed_mentions=NO_PING)
             sent_count += 1
             if minutes_before_delete > 0:
                 await sent_msg.delete(delay=minutes_before_delete * 60)
