@@ -237,9 +237,13 @@ AI_IDENTITY_PROMPT = {
 }
 
 AI_MAX_HISTORY_CHARS = 800  # trims the user's message if it's excessively long
+AI_HISTORY_MAX_TURNS = 10    # max conversation turns to remember (5 user + 5 assistant)
+AI_HISTORY_TIMEOUT_SECONDS = 900  # 15 minutes of inactivity clears history
 
 _ai_chat_enabled = defaultdict(lambda: True)      # guild_id -> bool, default ON
 _ai_provider = defaultdict(lambda: "groq")         # guild_id -> "groq", "grok", "openai", or "nvidia"
+_ai_history = defaultdict(lambda: deque(maxlen=AI_HISTORY_MAX_TURNS))  # (guild_id, channel_id, user_id) -> deque of {"role": "user"|"assistant", "content": ...}
+_ai_history_last_active = {}  # (guild_id, channel_id, user_id) -> last active timestamp
 
 _groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
@@ -248,22 +252,27 @@ def _system_prompt_for(provider: str) -> str:
     return f"{AI_BASE_SYSTEM_PROMPT} {AI_IDENTITY_PROMPT.get(provider, '')}"
 
 
-def _groq_chat_sync(user_message: str) -> str:
+def _groq_chat_sync(user_message: str, history: list) -> str:
     """Blocking call to Groq's API — run this off the event loop."""
+    messages = [{"role": "system", "content": _system_prompt_for("groq")}]
+    for turn in history:
+        messages.append({"role": turn["role"], "content": turn["content"][:AI_MAX_HISTORY_CHARS]})
+    messages.append({"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]})
     completion = _groq_client.chat.completions.create(
         model=GROQ_MODEL,
-        messages=[
-            {"role": "system", "content": _system_prompt_for("groq")},
-            {"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]}
-        ],
+        messages=messages,
         max_tokens=1500,
         temperature=0.7
     )
     return completion.choices[0].message.content
 
 
-def _xai_chat_sync(user_message: str) -> str:
+def _xai_chat_sync(user_message: str, history: list) -> str:
     """Blocking call to xAI's Grok API (OpenAI-compatible REST endpoint) — run off the event loop."""
+    messages = [{"role": "system", "content": _system_prompt_for("grok")}]
+    for turn in history:
+        messages.append({"role": turn["role"], "content": turn["content"][:AI_MAX_HISTORY_CHARS]})
+    messages.append({"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]})
     r = requests.post(
         "https://api.x.ai/v1/chat/completions",
         headers={
@@ -272,10 +281,7 @@ def _xai_chat_sync(user_message: str) -> str:
         },
         json={
             "model": XAI_MODEL,
-            "messages": [
-                {"role": "system", "content": _system_prompt_for("grok")},
-                {"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]}
-            ],
+            "messages": messages,
             "max_tokens": 1500,
             "temperature": 0.7
         },
@@ -287,8 +293,12 @@ def _xai_chat_sync(user_message: str) -> str:
     return r.json()["choices"][0]["message"]["content"]
 
 
-def _openai_chat_sync(user_message: str) -> str:
+def _openai_chat_sync(user_message: str, history: list) -> str:
     """Blocking call to OpenAI's real API — run off the event loop."""
+    messages = [{"role": "system", "content": _system_prompt_for("openai")}]
+    for turn in history:
+        messages.append({"role": turn["role"], "content": turn["content"][:AI_MAX_HISTORY_CHARS]})
+    messages.append({"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]})
     r = requests.post(
         "https://api.openai.com/v1/chat/completions",
         headers={
@@ -297,10 +307,7 @@ def _openai_chat_sync(user_message: str) -> str:
         },
         json={
             "model": OPENAI_MODEL,
-            "messages": [
-                {"role": "system", "content": _system_prompt_for("openai")},
-                {"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]}
-            ],
+            "messages": messages,
             "max_tokens": 1500,
             "temperature": 0.7
         },
@@ -312,8 +319,12 @@ def _openai_chat_sync(user_message: str) -> str:
     return r.json()["choices"][0]["message"]["content"]
 
 
-def _nvidia_chat_sync(user_message: str) -> str:
+def _nvidia_chat_sync(user_message: str, history: list) -> str:
     """Blocking call to NVIDIA NIM API (OpenAI-compatible REST endpoint) — run off the event loop."""
+    messages = [{"role": "system", "content": _system_prompt_for("nvidia")}]
+    for turn in history:
+        messages.append({"role": turn["role"], "content": turn["content"][:AI_MAX_HISTORY_CHARS]})
+    messages.append({"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]})
     r = requests.post(
         "https://integrate.api.nvidia.com/v1/chat/completions",
         headers={
@@ -322,10 +333,7 @@ def _nvidia_chat_sync(user_message: str) -> str:
         },
         json={
             "model": NVIDIA_NIM_MODEL,
-            "messages": [
-                {"role": "system", "content": _system_prompt_for("nvidia")},
-                {"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]}
-            ],
+            "messages": messages,
             "max_tokens": 1500,
             "temperature": 0.7
         },
@@ -337,43 +345,62 @@ def _nvidia_chat_sync(user_message: str) -> str:
     return r.json()["choices"][0]["message"]["content"]
 
 
-async def generate_ai_reply(user_message: str, guild_id: int) -> str:
+async def generate_ai_reply(user_message: str, guild_id: int, channel_id: int, user_id: int) -> str:
     provider = _ai_provider[guild_id]
+    history_key = (guild_id, channel_id, user_id)
+
+    # Check for 15-minute inactivity timeout and clear history if expired
+    now = time.time()
+    last_active = _ai_history_last_active.get(history_key, 0)
+    if now - last_active > AI_HISTORY_TIMEOUT_SECONDS:
+        _ai_history[history_key].clear()
+    _ai_history_last_active[history_key] = now
+
+    history = list(_ai_history[history_key])
 
     if provider == "grok":
         if not XAI_API_KEY:
             return "⚠ Grok isn't configured yet — an `XAI_API_KEY` needs to be set."
         try:
-            return await asyncio.to_thread(_xai_chat_sync, user_message)
+            reply = await asyncio.to_thread(_xai_chat_sync, user_message, history)
         except Exception as e:
             logger.error(f"xAI Grok chat error: {e}")
             return "⚠ Sorry, I couldn't get a response right now — try again in a moment."
 
-    if provider == "openai":
+    elif provider == "openai":
         if not OPENAI_API_KEY:
             return "⚠ OpenAI isn't configured yet — an `OPENAI_API_KEY` needs to be set."
         try:
-            return await asyncio.to_thread(_openai_chat_sync, user_message)
+            reply = await asyncio.to_thread(_openai_chat_sync, user_message, history)
         except Exception as e:
             logger.error(f"OpenAI chat error: {e}")
             return "⚠ Sorry, I couldn't get a response right now — try again in a moment."
 
-    if provider == "nvidia":
+    elif provider == "nvidia":
         if not NVIDIA_API_KEY:
             return "⚠ NVIDIA NIM isn't configured yet — a `NVIDIA_API_KEY` needs to be set."
         try:
-            return await asyncio.to_thread(_nvidia_chat_sync, user_message)
+            reply = await asyncio.to_thread(_nvidia_chat_sync, user_message, history)
         except Exception as e:
             logger.error(f"NVIDIA NIM chat error: {e}")
             return "⚠ Sorry, I couldn't get a response right now — try again in a moment."
 
-    if _groq_client is None:
-        return "⚠ AI chat isn't configured yet — a `GROQ_API_KEY` needs to be set."
-    try:
-        return await asyncio.to_thread(_groq_chat_sync, user_message)
-    except Exception as e:
-        logger.error(f"Groq chat error: {e}")
-        return "⚠ Sorry, I couldn't get a response right now — try again in a moment."
+    else:  # groq
+        if _groq_client is None:
+            return "⚠ AI chat isn't configured yet — a `GROQ_API_KEY` needs to be set."
+        try:
+            reply = await asyncio.to_thread(_groq_chat_sync, user_message, history)
+        except Exception as e:
+            logger.error(f"Groq chat error: {e}")
+            return "⚠ Sorry, I couldn't get a response right now — try again in a moment."
+
+    # Don't store error replies (they start with ⚠)
+    if not reply.startswith("⚠"):
+        # Append user message and assistant reply to history
+        _ai_history[history_key].append({"role": "user", "content": user_message[:AI_MAX_HISTORY_CHARS]})
+        _ai_history[history_key].append({"role": "assistant", "content": reply[:AI_MAX_HISTORY_CHARS]})
+
+    return reply
 
 
 CODE_BLOCK_PATTERN = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
@@ -586,8 +613,22 @@ async def on_message(message):
         clean_content = clean_content.strip()
 
         if clean_content:
+            # Handle replies to bot messages: if user replies to one of the bot's messages,
+            # include that message as context in the conversation history
+            history_key = (message.guild.id, message.channel.id, message.author.id)
+            if message.reference and message.reference.message_id:
+                try:
+                    ref_msg = await message.channel.fetch_message(message.reference.message_id)
+                    if ref_msg.author.id == bot.user.id and ref_msg.content:
+                        # Add the bot's previous reply as an assistant turn if not already in history
+                        existing_content = [turn["content"] for turn in _ai_history[history_key] if turn["role"] == "assistant"]
+                        if ref_msg.content[:AI_MAX_HISTORY_CHARS] not in existing_content:
+                            _ai_history[history_key].append({"role": "assistant", "content": ref_msg.content[:AI_MAX_HISTORY_CHARS]})
+                except (discord.NotFound, discord.Forbidden):
+                    pass  # Ignore if we can't fetch the referenced message
+
             async with message.channel.typing():
-                reply = await generate_ai_reply(clean_content, message.guild.id)
+                reply = await generate_ai_reply(clean_content, message.guild.id, message.channel.id, message.author.id)
             await send_ai_reply(message, reply)
             return
 
@@ -2362,7 +2403,12 @@ async def disable_ai_chat(interaction: discord.Interaction):
         await interaction.response.send_message("⛔ This command is restricted to the Dev only.", ephemeral=True)
         return
     _ai_chat_enabled[interaction.guild.id] = False
-    await interaction.response.send_message("🔇 AI chat is now **disabled**.")
+    # Clear all AI conversation history for this guild
+    keys_to_clear = [k for k in _ai_history.keys() if k[0] == interaction.guild.id]
+    for k in keys_to_clear:
+        _ai_history[k].clear()
+        _ai_history_last_active.pop(k, None)
+    await interaction.response.send_message("🔇 AI chat is now **disabled**. Conversation history cleared.")
 
 
 @bot.tree.command(name="changeaimodel", description="Switch the AI chat provider between Groq, Grok, OpenAI, and NVIDIA NIM (Dev only)")
